@@ -200,7 +200,14 @@ test("advisor falls back to the last known models when refresh reaches its deadl
         options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
       });
     };
-    assert.deepEqual(await refreshAvailableModels(h.ctx, undefined, 5), [model]);
+    // Node 22's AbortSignal.timeout timer is unreferenced; keep the test process
+    // alive until the deadline fires, then release the watchdog immediately.
+    const keepAlive = setTimeout(() => {}, 1000);
+    try {
+      assert.deepEqual(await refreshAvailableModels(h.ctx, undefined, 5), [model]);
+    } finally {
+      clearTimeout(keepAlive);
+    }
   } finally { f.close(); }
 });
 
