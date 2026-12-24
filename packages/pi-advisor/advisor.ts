@@ -400,13 +400,34 @@ export function parseSpec(spec: string): { provider: string; id: string } | unde
   return { provider: spec.slice(0, slash), id: spec.slice(slash + 1) };
 }
 
-function refreshAvailableModels(ctx: ExtensionContext): Model<Api>[] {
+export const ADVISOR_MODEL_REFRESH_TIMEOUT_MS = 10_000;
+
+export async function refreshAvailableModels(
+  ctx: ExtensionContext,
+  reviewSignal?: AbortSignal,
+  timeoutMs = ADVISOR_MODEL_REFRESH_TIMEOUT_MS,
+): Promise<Model<Api>[]> {
+  const callerSignal = reviewSignal ?? ctx.signal;
+  callerSignal?.throwIfAborted();
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+  let onAbort: (() => void) | undefined;
   try {
-    ctx.modelRegistry.refresh();
-  } catch {
+    const aborted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    await Promise.race([ctx.modelRegistry.refresh({ signal }), aborted]);
+  } catch (error: unknown) {
+    callerSignal?.throwIfAborted();
+    if (!timeoutSignal.aborted && error instanceof Error && error.name === "AbortError") throw error;
     // Keep advisor usable with the registry's last known model set if a dynamic
-    // provider refresh fails. models.json load errors are reported via getError().
+    // provider refresh fails or reaches its deadline. models.json errors are reported via getError().
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
   }
+  callerSignal?.throwIfAborted();
   return ctx.modelRegistry.getAvailable();
 }
 
@@ -424,7 +445,11 @@ export async function tryModel(
 }
 
 // Returns null when the advisor is disabled.
-export async function resolveAdvisor(ctx: ExtensionContext, config: EffectiveAdvisorConfig): Promise<Resolved | null> {
+export async function resolveAdvisor(
+  ctx: ExtensionContext,
+  config: EffectiveAdvisorConfig,
+  reviewSignal?: AbortSignal,
+): Promise<Resolved | null> {
   const { spec, source, thinking: requestedThinking, timeoutMs } = config;
   const warnings: string[] = [];
 
@@ -432,7 +457,7 @@ export async function resolveAdvisor(ctx: ExtensionContext, config: EffectiveAdv
 
   // Refresh before resolving so OAuth/subscription-backed model mutations and
   // newly logged-in providers are visible to advisor just like they are to /model.
-  cacheModels(refreshAvailableModels(ctx));
+  cacheModels(await refreshAvailableModels(ctx, reviewSignal));
 
   if (!spec) {
     throw new Error("Advisor is not configured. Choose a trusted reviewer model with /advisor before sending transcripts.");
@@ -580,7 +605,7 @@ async function runAdvisor(
     };
   }
 
-  const resolved = await resolveAdvisor(ctx, config);
+  const resolved = await resolveAdvisor(ctx, config, signal);
   signal?.throwIfAborted();
   if (!resolved) return { text: "Advisor is disabled (/advisor none). Enable it with /advisor.", disabled: true };
 
@@ -701,6 +726,7 @@ export default function advisorExtension(pi: ExtensionAPI) {
   let loopCount = 0;
   let autoReviewedThisRound = false;
   let autoRunning = false; // guard against re-entrancy from our own injections
+  let modelRefreshGeneration = 0;
   let round = new AbortController();
   const resetRound = () => {
     round.abort();
@@ -739,12 +765,18 @@ export default function advisorExtension(pi: ExtensionAPI) {
     }
   };
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
+    const generation = ++modelRefreshGeneration;
     resetRound();
-    cacheModels(refreshAvailableModels(ctx));
+    void refreshAvailableModels(ctx)
+      .then((models) => {
+        if (generation === modelRefreshGeneration) cacheModels(models);
+      })
+      .catch(() => {});
     applyActivation(ctx.cwd, contextProjectTrusted(ctx));
   });
   pi.on("session_shutdown", () => {
+    modelRefreshGeneration++;
     resetRound();
     round.abort();
     cacheModels([]);
@@ -1027,7 +1059,8 @@ export default function advisorExtension(pi: ExtensionAPI) {
       const tokens = (args ?? "").trim().split(/\s+/).filter(Boolean);
       const cwd = ctx.cwd;
       const head = tokens[0]?.toLowerCase();
-      cacheModels(refreshAvailableModels(ctx));
+      const refreshedModels = await refreshAvailableModels(ctx);
+      cacheModels(refreshedModels);
       applyActivation(ctx.cwd, contextProjectTrusted(ctx));
 
       if (head === "?") {
@@ -1105,7 +1138,7 @@ export default function advisorExtension(pi: ExtensionAPI) {
 
       if (tokens.length === 0) {
         showStatus();
-        const avail = refreshAvailableModels(ctx).map((m) => `${m.provider}/${m.id}`).sort();
+        const avail = refreshedModels.map((m) => `${m.provider}/${m.id}`).sort();
         const DEFAULT_OPT = "↻ clear model config (not configured unless another scope/env sets one)";
         const NONE_OPT = "✗ none (disable advisor)";
         const choice = await scrollableSelect(ctx, "Advisor model", [DEFAULT_OPT, NONE_OPT, ...avail]);

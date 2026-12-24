@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.10 - 2026-12-24
+
+### Changed
+
+- Update the development, type-compatibility, and test baseline to Pi SDK 1.11.0; retain the Pi 0.84.4 runtime minimum.
+
 ## 0.1.9 - 2026-11-17
 
 ### Changed

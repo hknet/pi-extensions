@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.10 - 2026-12-24
+
+### Changed
+
+- Update the development, typecheck, and test baseline across all extensions to Pi SDK 1.11.0; retain the documented Pi 0.84.4 runtime minimum.
+- Keep TypeBox at 1.3.27, the host-provided version pinned by Pi SDK 1.11.0, and refresh the dependency lockfile.
+- Bound asynchronous advisor model-registry refreshes, keep the last known models on timeout or refresh failure, and avoid blocking session startup.
+
+### Security
+
+- Override Pi SDK 1.11.0's vulnerable `semver@7.8.5` pin with the patched `semver@7.8.6` release.
+
+### Development
+
+- Cover delayed, failed, timed-out, and cancelled advisor model refreshes; validate all extensions against Pi SDK 1.11.0.
+
 ## 0.3.9 - 2026-11-17
 
 ### Changed

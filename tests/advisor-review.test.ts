@@ -9,7 +9,7 @@ import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { fauxAssistantMessage, fauxThinking } from "@earendil-works/pi-ai/providers/faux";
 import advisorExtension, {
   buildTranscript, getAdviseCompletions, resolveAdviseMode,
-  resolveEffectiveConfig, resolveAdvisor, tryModel,
+  resolveEffectiveConfig, resolveAdvisor, refreshAvailableModels, tryModel,
 } from "../packages/pi-advisor/advisor.js";
 
 function fixture() {
@@ -155,8 +155,100 @@ test("model resolution handles API-key/header auth, rejects missing auth and nev
     assert.equal(resolved?.thinking, "high");
     assert.equal(resolved?.warnings.length, 1);
     assert.equal(resolved?.timeoutMs, 456);
-    h.registry.refresh = () => { throw new Error("offline"); };
+    h.registry.refresh = async () => { throw new Error("offline"); };
     assert.ok(await resolveAdvisor(h.ctx, resolveEffectiveConfig(f.cwd)));
+  } finally { f.close(); }
+});
+
+test("advisor awaits async model refresh before looking up reviewer models", async () => {
+  const f = fixture();
+  try {
+    const h = harness(f.cwd);
+    f.project({ model: "reviewer/model" });
+    let refreshed = false;
+    let finishRefresh!: () => void;
+    let refreshSignal: AbortSignal | undefined;
+    h.registry.getAvailable = () => refreshed ? [model] : [];
+    h.registry.find = (provider: string, id: string) =>
+      refreshed && provider === model.provider && id === model.id ? model : undefined;
+    h.registry.refresh = async (options?: { signal?: AbortSignal }) => {
+      refreshSignal = options?.signal;
+      await new Promise<void>((resolve) => { finishRefresh = resolve; });
+      refreshed = true;
+    };
+    h.setAuth(async () => ({ ok: true, apiKey: "test-key" }));
+    const controller = new AbortController();
+    (h.ctx as any).signal = controller.signal;
+
+    const pending = resolveAdvisor(h.ctx, resolveEffectiveConfig(f.cwd));
+    assert.equal(refreshed, false);
+    assert.equal(h.calls, 0);
+    finishRefresh();
+    const resolved = await pending;
+    assert.equal(resolved?.model, model);
+    assert.ok(refreshSignal);
+    assert.equal(refreshSignal.aborted, false);
+  } finally { f.close(); }
+});
+
+test("advisor falls back to the last known models when refresh reaches its deadline", async () => {
+  const f = fixture();
+  try {
+    const h = harness(f.cwd);
+    h.registry.refresh = async (options?: { signal?: AbortSignal }) => {
+      await new Promise<void>((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+      });
+    };
+    assert.deepEqual(await refreshAvailableModels(h.ctx, undefined, 5), [model]);
+  } finally { f.close(); }
+});
+
+test("advisor model picker reuses the first model refresh result", async () => {
+  const f = fixture();
+  try {
+    const h = harness(f.cwd);
+    let refreshCalls = 0;
+    h.registry.refresh = async () => { refreshCalls++; };
+    (h.ctx as any).hasUI = true;
+    (h.ctx.ui as any).custom = async () => "reviewer/model";
+    (h.ctx.ui as any).select = async () => undefined;
+
+    await h.commands.get("advisor").handler("", h.ctx);
+    assert.equal(refreshCalls, 1);
+  } finally { f.close(); }
+});
+
+test("advisor session startup does not wait for model catalog refresh", async () => {
+  const f = fixture();
+  try {
+    const h = harness(f.cwd);
+    let finishRefresh!: () => void;
+    h.registry.refresh = () => new Promise<void>((resolve) => { finishRefresh = resolve; });
+    await h.emit("session_start");
+    assert.equal(typeof finishRefresh, "function");
+    finishRefresh();
+  } finally { f.close(); }
+});
+
+test("advisor cancellation during model refresh stops before auth resolution", async () => {
+  const f = fixture();
+  try {
+    const h = harness(f.cwd);
+    f.project({ model: "reviewer/model" });
+    const controller = new AbortController();
+    (h.ctx as any).signal = controller.signal;
+    h.registry.refresh = async (options?: { signal?: AbortSignal }) => {
+      assert.ok(options?.signal);
+      controller.abort();
+    };
+    h.setAuth(async () => ({ ok: true, apiKey: "test-key" }));
+
+    await assert.rejects(
+      resolveAdvisor(h.ctx, resolveEffectiveConfig(f.cwd)),
+      (error: unknown) => error instanceof Error && error.name === "AbortError",
+    );
+    assert.equal(h.calls, 0);
   } finally { f.close(); }
 });
 
@@ -235,12 +327,21 @@ test("old automatic reviews cannot unlock new reviews or deliver after session r
     f.project({ model: "reviewer/model", whenStuck: 1 });
     const h = harness(f.cwd);
     const pending: Array<(auth: object) => void> = [];
-    h.setAuth(() => new Promise(resolve => pending.push(resolve)));
+    const authStarted: Array<() => void> = [];
+    const waitForAuth = () => new Promise<void>((resolve) => authStarted.push(resolve));
+    h.setAuth(() => {
+      authStarted.shift()?.();
+      return new Promise(resolve => pending.push(resolve));
+    });
+    const firstAuthStarted = waitForAuth();
     const old = h.emit("tool_result", result("old"));
+    await firstAuthStarted;
     assert.equal(h.calls, 1);
     await h.emit("session_shutdown");
     await h.emit("session_start");
+    const secondAuthStarted = waitForAuth();
     const current = h.emit("tool_result", result("current"));
+    await secondAuthStarted;
     assert.equal(h.calls, 2);
     pending[0]({ ok: true, apiKey: "test-key" });
     await old; // aborted after auth, before any provider request
@@ -259,8 +360,14 @@ test("manual review cancelled during auth produces no feedback after a new promp
     f.project({ model: "reviewer/model" });
     const h = harness(f.cwd);
     let finish!: (auth: object) => void;
-    h.setAuth(() => new Promise(resolve => { finish = resolve; }));
+    let markAuthStarted!: () => void;
+    const authStarted = new Promise<void>((resolve) => { markAuthStarted = resolve; });
+    h.setAuth(() => {
+      markAuthStarted();
+      return new Promise(resolve => { finish = resolve; });
+    });
     const pending = h.commands.get("advise").handler("show", h.ctx);
+    await authStarted;
     await h.emit("input", { source: "interactive" });
     finish({ ok: true, apiKey: "test-key" });
     await pending;

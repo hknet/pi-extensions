@@ -10,6 +10,7 @@ interface PackageManifest {
   peerDependenciesMeta?: Record<string, { optional?: boolean }>;
   private?: boolean;
   devDependencies?: Record<string, string>;
+  overrides?: Record<string, Record<string, string>>;
   allowScripts?: Record<string, boolean>;
 }
 
@@ -84,8 +85,17 @@ test("Pi SDK development dependencies stay on one release to avoid duplicate typ
   const versions = sdkPackages.map((name) => manifest.devDependencies?.[name]);
   assert.ok(versions.every((version) => version !== undefined));
   assert.equal(new Set(versions).size, 1);
-  assert.ok(versions.every((version) => version === "1.5.2"), "SDK baseline is Pi 1.5.2");
-  assert.equal(manifest.devDependencies?.typebox, "1.3.27", "TypeBox matches Pi SDK 1.5.2");
+  assert.ok(versions.every((version) => version === "1.11.0"), "SDK baseline is Pi 1.11.0");
+  assert.equal(manifest.devDependencies?.typebox, "1.3.27", "TypeBox matches Pi SDK 1.11.0");
+});
+
+test("Pi SDK semver dependency uses the security-fixed patch", () => {
+  const manifest = readManifest("package.json");
+  assert.equal(manifest.overrides?.["@earendil-works/pi-coding-agent@1.11.0"]?.semver, "7.8.6");
+  const lock = JSON.parse(readFileSync("package-lock.json", "utf8")) as {
+    packages: Record<string, { version?: string }>;
+  };
+  assert.equal(lock.packages["node_modules/semver"]?.version, "7.8.6");
 });
 
 test("install-script denylist follows the exact transitive package versions", () => {

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.14 - 2026-12-24
+
+### Changed
+
+- Update the development, type-compatibility, and test baseline to Pi SDK 1.11.0; retain the Pi 0.84.4 runtime minimum.
+- Bound Pi's asynchronous model-registry refresh before reading available reviewer models, keep the last known models on timeout or refresh failure, and avoid blocking session startup.
+
+### Tests
+
+- Cover delayed refresh completion, rejected and timed-out refresh fallback, non-blocking startup, and cancellation during refresh.
+
 ## 0.1.13 - 2026-11-17
 
 ### Changed
